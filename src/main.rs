@@ -340,10 +340,16 @@ unsafe fn import(
         for plane in &l.planes[..l.nb_planes as usize] {
             let obj = d.objects[plane.object as usize];
             if !formats.contains(&(format, obj.modifier)) {
+                let offered: Vec<String> = formats
+                    .iter()
+                    .filter(|f| f.0 == format)
+                    .map(|f| format!("{:#x}", f.1))
+                    .collect();
                 return Err(format!(
-                    "compositor does not accept {} with modifier {:#x}",
+                    "compositor does not accept {} with modifier {:#x} (it offers: [{}])",
                     String::from_utf8_lossy(&format.to_le_bytes()),
-                    obj.modifier
+                    obj.modifier,
+                    offered.join(", ")
                 ));
             }
             p.add(
@@ -394,6 +400,14 @@ fn run() -> Result<()> {
     let (Some(path), None) = (args.next(), args.next()) else {
         return Err("usage: vwall <video.mp4>".into());
     };
+    // Ask Mesa for linear (untiled) video surfaces. Compositors often cannot
+    // import AMD's tiled NV12. Must be set before VA-API is opened.
+    let flags = match std::env::var("AMD_DEBUG") {
+        Ok(v) if !v.is_empty() => format!("{v},notiling"),
+        _ => "notiling".into(),
+    };
+    std::env::set_var("AMD_DEBUG", flags);
+
     let mut dec = unsafe { Decoder::open(&path)? };
 
     let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland session: {e}"))?;
