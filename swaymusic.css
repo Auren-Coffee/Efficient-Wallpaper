@@ -1,0 +1,56 @@
+/* Music card: matches a near-black panel with a periwinkle accent. */
+.widget-mpris {
+  --mpris-album-art-icon-size: 112px;
+  --mpris-album-art-overlay: rgba(5, 5, 6, 0.72);
+  --mpris-album-art-shadow: none;
+}
+.widget-mpris .widget-mpris-player {
+  margin: 8px 16px;
+  border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, 0.08);
+}
+/* Square card: the whole cover stays visible, text sits on a fade at the bottom.
+   Panel much wider or narrower than usual? Change padding-top to keep it square. */
+.widget-mpris .widget-mpris-player .mpris-background { filter: none; }
+.widget-mpris .widget-mpris-player .mpris-overlay {
+  padding: 135px 14px 8px;
+  min-height: 116px;
+  background-color: transparent;
+  background-image: linear-gradient(to bottom,
+    rgba(5, 5, 6, 0) 50%, rgba(5, 5, 6, 0.75) 68%, rgba(5, 5, 6, 0.94) 100%);
+}
+.widget-mpris .widget-mpris-title { font-size: 1.05rem; font-weight: 600; color: #f0f0f4; }
+/* this line is the live progress bar */
+.widget-mpris .widget-mpris-subtitle {
+  font-family: "JetBrains Mono", monospace;
+  font-size: 0.68rem;
+  color: #a3b4e8;
+  margin-top: 8px;
+}
+.widget-mpris .mpris-overlay button {
+  min-width: 36px;
+  min-height: 36px;
+  margin-top: 6px;
+  color: #f0f0f4;
+}
+.widget-mpris .mpris-overlay button:hover { background-color: rgba(163, 180, 232, 0.18); }
+
+/* shuffle and repeat buttons are -10 s / +10 s: hide their icons, draw ours */
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:first-child,
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:last-child {
+  background-repeat: no-repeat;
+  background-position: center;
+  background-size: 24px 24px;
+  border: none;
+  box-shadow: none;
+}
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:first-child {
+  background-image: url("swaymusic-back10.svg");
+}
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:last-child {
+  background-image: url("swaymusic-fwd10.svg");
+}
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:first-child image,
+.widget-mpris .widget-mpris-player .mpris-overlay > box > button:last-child image {
+  opacity: 0;
+}

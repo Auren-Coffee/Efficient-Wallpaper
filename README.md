@@ -1,47 +1,67 @@
-# vwall
+# SwayMusic
 
-Looping H.264 MP4 wallpaper for Wayland. It accepts only `.mp4` files with
-8-bit H.264 (`yuv420p` / NV12) video, up to 10 seconds. Hardware decode on the
-AMD GPU (VA-API), zero-copy DMA-BUF to the compositor, capped at 30 presented
-frames per second.
+A small music player that shows up inside `swaync-client -t`.
+FFmpeg decodes (your system libraries, nothing bundled), ALSA plays.
 
-    vwall /path/to/video.mp4
+## Install
 
-## Supported
+```sh
+tar xf swaymusic.tar.gz && cd swaymusic
+./install.sh           # or: ./install.sh --hifi
+```
 
-- `.mp4` files only, containing 8-bit H.264 (`yuv420p`) video, up to 10 seconds. Audio and other tracks are ignored.
-- The display rate is capped at 30 fps. Higher-rate sources still need to be decoded before frames can be dropped, so 30 fps input minimizes decoder and GPU work.
-- Compositors with wlr-layer-shell: Hyprland, Sway, river, niri, KDE Plasma.
-  GNOME is not supported.
-- One monitor (the compositor chooses it).
+Then open any song from your file manager and run `swaync-client -t`.
 
-## Runtime packages
+Undo with `./install.sh --remove`.
 
-FFmpeg is not needed to run vwall. The MP4 reader and the H.264 decode
-code are built into the binary. It needs only libva, libdrm and the Mesa driver:
+## What you get in the panel
 
-- Arch: `libva libdrm mesa` (older Mesa packaging also needs `libva-mesa-driver`)
-- Ubuntu 24.04: `libva2 libva-drm2 libdrm2 mesa-va-drivers`
+- Full square cover as the card: embedded picture, else `cover/folder/front/album.(jpg|png|webp)`
+- Title and artist
+- Live progress line with time (updates while the panel is open)
+- Previous, play/pause, next: walks the current folder in natural order
+- -10 s and +10 s on the outer buttons. These are SwayNC's shuffle and repeat buttons
+  restyled, so another music app with shuffle/repeat would show the same icons
 
-The binary is built on Ubuntu 24.04, so it needs glibc 2.39 or newer.
+The card disappears when you run `swaymusic quit`, or 10 minutes after the folder ends.
 
-## Best input
+## Audio quality
 
-(The `ffmpeg` command below is only for converting a file once, on any machine.)
+- FLAC goes to ALSA at its own rate and bit depth, without resampling or volume scaling
+- The default device goes through PipeWire, so your volume slider keeps working.
+  PipeWire may resample to 48 kHz; `--hifi` lets it follow the song's rate
+  (then `systemctl --user restart pipewire pipewire-pulse`)
+- Direct to hardware (bit-perfect): find the card with `aplay -l`, then use
+  `Exec=env SWAYMUSIC_DEVICE=hw:0,0 /home/YOU/.local/bin/swaymusic %f`
+  in `~/.local/share/applications/swaymusic.desktop`.
+  While it plays, other apps can't use that card and the volume slider has no effect.
+  If the card is busy, the player falls back to the default device
+- More than two channels are mixed down to stereo
 
-For the lowest ongoing decode and GPU cost, re-encode once to 30 fps 8-bit
-H.264 at your screen resolution (max 10 s):
+## Commands (for Hyprland keybinds)
 
-    ffmpeg -i in.mp4 -t 10 -an -vf "fps=30,scale=1920:-2" -c:v libx264 -profile:v high \
-      -pix_fmt yuv420p -crf 20 -x264-params ref=1:bframes=0 -movflags +faststart wallpaper.mp4
+```sh
+swaymusic toggle | next | prev | quit
+swaymusic seek 500   # 0-1000
+SWAYMUSIC_DEBUG=1 swaymusic song.flac   # print the output format
+```
 
-One reference frame and no B-frames let the decoder keep far fewer frames in
-GPU memory. The file gets somewhat larger at the same quality.
+`SWAYMUSIC_NO_BAR=1` hides the text progress line.
 
-## Measure
+## Manual SwayNC setup
 
-    grep -E '^(Rss|Pss|Private_Dirty)' /proc/$(pidof vwall)/smaps_rollup
-    grep -E 'drm-(memory|resident)' /proc/$(pidof vwall)/fdinfo/* | sort -u   # GPU memory
+Only needed if the installer can't parse your `config.json`.
+Add `"mpris"` to `widgets`, and this to `widget-config`:
 
-    pidstat -p $(pidof vwall) 1      # CPU
-    ps -o rss= -p $(pidof vwall)     # RAM in KiB
+```json
+"mpris": { "show-album-art": "never" }
+```
+
+Append `swaymusic.css` to `~/.config/swaync/style.css`, and copy both `.svg` icons next to it.
+
+## Rebuild from source
+
+```sh
+gcc -std=c11 -O2 swaymusic.c -o swaymusic $(pkg-config --cflags --libs \
+  libavformat libavcodec libswresample libavutil alsa gio-unix-2.0) -pthread -lm
+```
