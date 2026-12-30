@@ -1,7 +1,8 @@
-//! vwall <video.mp4> - looping MP4 wallpaper for Wayland.
+//! vwall <video.mp4> - looping H.264 MP4 wallpaper for Wayland.
 //!
-//! VA-API (AMD VCN) decodes into GPU memory, the frame is exported as a DMA-BUF
-//! and handed to the compositor. Pixels are never copied or touched by the CPU.
+//! Specialized for one format: 8-bit H.264 in MP4, up to 10 seconds, looped.
+//! VA-API (AMD VCN) decodes into GPU memory, the frame is exported as an NV12
+//! DMA-BUF and handed to the compositor. Pixels are never copied or touched by the CPU.
 
 use ffmpeg_sys_next as ff;
 use std::ffi::{CStr, CString};
@@ -23,6 +24,9 @@ use wayland_protocols_wlr::layer_shell::v1::client::{
 };
 
 const MAX_FPS: f64 = 30.0;
+// 10 seconds with 100 ms slack for container/frame-duration rounding.
+const MAX_DURATION_US: i64 = 10_100_000;
+const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 type Result<T> = std::result::Result<T, String>;
 
@@ -125,7 +129,12 @@ impl Decoder {
         let mp4 = ff::av_find_input_format(c"mp4".as_ptr());
         let mut fmt = null_mut();
         check(ff::avformat_open_input(&mut fmt, url.as_ptr(), mp4, null_mut()), "open mp4")?;
+
+        // Shrink startup probe budget for local short MP4 files.
+        (*fmt).probesize = 256 * 1024;
+        (*fmt).max_analyze_duration = 500_000;
         check(ff::avformat_find_stream_info(fmt, null_mut()), "read mp4")?;
+
         let stream = check(
             ff::av_find_best_stream(fmt, ff::AVMediaType::AVMEDIA_TYPE_VIDEO, -1, -1, null_mut(), 0),
             "find video stream",
@@ -140,12 +149,34 @@ impl Decoder {
 
         let st = *(*fmt).streams.add(stream as usize);
         let par = (*st).codecpar;
-        if !matches!((*par).codec_id, ff::AVCodecID::AV_CODEC_ID_H264 | ff::AVCodecID::AV_CODEC_ID_HEVC) {
-            return Err("only H.264 or HEVC video in MP4 is supported".into());
+        if (*par).width <= 0 || (*par).height <= 0 {
+            return Err("invalid video dimensions".into());
         }
-        let codec = ff::avcodec_find_decoder((*par).codec_id);
+
+        let dur_us = if (*fmt).duration > 0 {
+            (*fmt).duration
+        } else if (*st).duration > 0 && (*st).time_base.den > 0 {
+            ff::av_rescale_q(
+                (*st).duration,
+                (*st).time_base,
+                ff::AVRational { num: 1, den: 1_000_000 },
+            )
+        } else {
+            0
+        };
+        if dur_us > MAX_DURATION_US {
+            return Err(format!(
+                "video is {:.1}s long (maximum supported is 10s)",
+                dur_us as f64 / 1_000_000.0
+            ));
+        }
+
+        if (*par).codec_id != ff::AVCodecID::AV_CODEC_ID_H264 {
+            return Err("only 8-bit H.264 video in MP4 is supported".into());
+        }
+        let codec = ff::avcodec_find_decoder(ff::AVCodecID::AV_CODEC_ID_H264);
         if codec.is_null() {
-            return Err("FFmpeg has no decoder for this codec".into());
+            return Err("FFmpeg has no H.264 decoder".into());
         }
         let ctx = ff::avcodec_alloc_context3(codec);
         if ctx.is_null() {
@@ -172,7 +203,7 @@ impl Decoder {
         (*ctx).hw_device_ctx = device; // ownership moves to the codec context
         (*ctx).get_format = Some(pick_vaapi);
         (*ctx).thread_count = 1; // the GPU decodes; CPU threads only cost RAM
-        (*ctx).extra_hw_frames = 4; // frames the compositor may be holding
+        (*ctx).extra_hw_frames = 2; // minimal extra surfaces for compositor hold
         check(ff::avcodec_open2(ctx, codec, null_mut()), "open decoder")?;
 
         let rate = (*st).avg_frame_rate;
@@ -192,7 +223,7 @@ impl Decoder {
             let r = ff::avcodec_receive_frame(self.ctx, frame.0);
             if r >= 0 {
                 if (*frame.0).format != ff::AVPixelFormat::AV_PIX_FMT_VAAPI as i32 {
-                    return Err("GPU cannot decode this video profile".into());
+                    return Err("GPU cannot decode this H.264 profile".into());
                 }
                 return Ok(frame);
             }
@@ -207,7 +238,7 @@ impl Decoder {
                 continue;
             }
             if r != ff::AVERROR(libc::EAGAIN) {
-                check(r, "decode (unsupported profile?)")?;
+                check(r, "decode (unsupported H.264 profile?)")?;
             }
             let r = ff::av_read_frame(self.fmt, self.pkt);
             if r == ff::AVERROR_EOF {
@@ -218,7 +249,7 @@ impl Decoder {
             if (*self.pkt).stream_index == self.stream {
                 let r = ff::avcodec_send_packet(self.ctx, self.pkt);
                 ff::av_packet_unref(self.pkt);
-                check(r, "decode (unsupported profile?)")?;
+                check(r, "decode (unsupported H.264 profile?)")?;
             } else {
                 ff::av_packet_unref(self.pkt);
             }
@@ -262,7 +293,10 @@ delegate_noop!(State: ignore ZwpLinuxBufferParamsV1);
 impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
     fn event(s: &mut Self, _: &ZwpLinuxDmabufV1, e: dmabuf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
         if let dmabuf::Event::Modifier { format, modifier_hi, modifier_lo } = e {
-            s.formats.push((format, (modifier_hi as u64) << 32 | modifier_lo as u64));
+            // Only track NV12 modifiers to keep state tiny.
+            if format == fourcc(b"NV12") {
+                s.formats.push((format, (modifier_hi as u64) << 32 | modifier_lo as u64));
+            }
         }
     }
 }
@@ -297,9 +331,13 @@ impl Dispatch<ZwlrLayerSurfaceV1, wl_surface::WlSurface> for State {
                 let (vw, vh) = (s.video.0 as f64, s.video.1 as f64);
                 // Fill the screen, cropping the overflow (like CSS "cover").
                 let aspect = w as f64 / h as f64;
-                let (cw, ch) = if vw / vh > aspect { (vh * aspect, vh) } else { (vw, vw / aspect) };
+                let (cw, ch) = if vw / vh > aspect {
+                    ((vh * aspect).min(vw), vh)
+                } else {
+                    (vw, (vw / aspect).min(vh))
+                };
                 let vp = s.viewport.as_ref().unwrap();
-                vp.set_source((vw - cw) / 2.0, (vh - ch) / 2.0, cw, ch);
+                vp.set_source(((vw - cw) / 2.0).max(0.0), ((vh - ch) / 2.0).max(0.0), cw, ch);
                 vp.set_destination(w, h);
                 // Opaque: the compositor can skip everything underneath.
                 let region = s.compositor.as_ref().unwrap().create_region(qh, ());
@@ -315,7 +353,7 @@ impl Dispatch<ZwlrLayerSurfaceV1, wl_surface::WlSurface> for State {
     }
 }
 
-/// Import a decoded surface as a wl_buffer. Happens once per surface in the pool.
+/// Import a decoded NV12 surface as a wl_buffer. Happens once per surface in the pool.
 unsafe fn import(
     frame: &Frame,
     linux_dmabuf: &ZwpLinuxDmabufV1,
@@ -328,37 +366,56 @@ unsafe fn import(
     check(ff::av_hwframe_map(drm.0, frame.0, 1 /* AV_HWFRAME_MAP_READ */), "export DMA-BUF")?;
     let d = &*((*drm.0).data[0] as *const DrmDesc);
 
-    let format = match d.layers[0].format {
-        f if f == fourcc(b"R8  ") || f == fourcc(b"NV12") => fourcc(b"NV12"),
-        f if f == fourcc(b"R16 ") || f == fourcc(b"P010") => fourcc(b"P010"),
-        f => return Err(format!("unexpected surface format {f:#x}")),
-    };
+    if d.nb_layers <= 0 || d.nb_layers as usize > d.layers.len() {
+        return Err("exported DMA-BUF has invalid layer count".into());
+    }
+    if d.nb_objects <= 0 || d.nb_objects as usize > d.objects.len() {
+        return Err("exported DMA-BUF has invalid object count".into());
+    }
+
+    let format = fourcc(b"NV12");
+    if d.layers[0].format != fourcc(b"R8  ") && d.layers[0].format != format {
+        return Err(format!("only 8-bit NV12 H.264 is supported (got format {:#x})", d.layers[0].format));
+    }
 
     let p = linux_dmabuf.create_params(qh, ());
     let mut index = 0;
     for l in &d.layers[..d.nb_layers as usize] {
+        if l.nb_planes <= 0 || l.nb_planes as usize > l.planes.len() {
+            p.destroy();
+            return Err("exported DMA-BUF has invalid plane count".into());
+        }
         for plane in &l.planes[..l.nb_planes as usize] {
+            if plane.object < 0 || plane.object >= d.nb_objects {
+                p.destroy();
+                return Err("exported DMA-BUF has invalid plane object index".into());
+            }
             let obj = d.objects[plane.object as usize];
-            if !formats.contains(&(format, obj.modifier)) {
+            let send_mod = if formats.contains(&(format, obj.modifier)) {
+                obj.modifier
+            } else if formats.contains(&(format, DRM_FORMAT_MOD_INVALID)) {
+                // linux-dmabuf-v1: DRM_FORMAT_MOD_INVALID tells the compositor
+                // to derive the effective modifier implicitly from the DMA-BUF.
+                DRM_FORMAT_MOD_INVALID
+            } else {
+                p.destroy();
                 let offered: Vec<String> = formats
                     .iter()
-                    .filter(|f| f.0 == format)
                     .map(|f| format!("{:#x}", f.1))
                     .collect();
                 return Err(format!(
-                    "compositor does not accept {} with modifier {:#x} (it offers: [{}])",
-                    String::from_utf8_lossy(&format.to_le_bytes()),
+                    "compositor does not accept NV12 with modifier {:#x} (it offers: [{}])",
                     obj.modifier,
                     offered.join(", ")
                 ));
-            }
+            };
             p.add(
                 BorrowedFd::borrow_raw(obj.fd), // duplicated by wayland-client on send
                 index,
                 plane.offset as u32,
                 plane.pitch as u32,
-                (obj.modifier >> 32) as u32,
-                obj.modifier as u32,
+                (send_mod >> 32) as u32,
+                send_mod as u32,
             );
             index += 1;
         }
@@ -389,7 +446,9 @@ fn wait(queue: &mut EventQueue<State>, state: &mut State, due: Instant) -> Resul
             events: libc::POLLIN,
             revents: 0,
         };
-        if unsafe { libc::poll(&mut fd, 1, timeout) } > 0 {
+        if unsafe { libc::poll(&mut fd, 1, timeout) } > 0
+            && (fd.revents & (libc::POLLIN | libc::POLLERR | libc::POLLHUP)) != 0
+        {
             guard.read().map_err(|e| err(&e))?;
         }
     }
@@ -402,11 +461,14 @@ fn run() -> Result<()> {
     };
     // Ask Mesa for linear (untiled) video surfaces. Compositors often cannot
     // import AMD's tiled NV12. Must be set before VA-API is opened.
-    let flags = match std::env::var("AMD_DEBUG") {
-        Ok(v) if !v.is_empty() => format!("{v},notiling"),
-        _ => "notiling".into(),
-    };
-    std::env::set_var("AMD_DEBUG", flags);
+    match std::env::var("AMD_DEBUG") {
+        Ok(v) if !v.is_empty() && !v.split(',').any(|t| t == "notiling") => {
+            std::env::set_var("AMD_DEBUG", format!("{v},notiling"));
+        }
+        Err(_) => std::env::set_var("AMD_DEBUG", "notiling"),
+        Ok(v) if v.is_empty() => std::env::set_var("AMD_DEBUG", "notiling"),
+        _ => {}
+    }
 
     let mut dec = unsafe { Decoder::open(&path)? };
 
