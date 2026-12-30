@@ -1,0 +1,505 @@
+//! vwall <video.mp4> - looping MP4 wallpaper for Wayland.
+//!
+//! VA-API (AMD VCN) decodes into GPU memory, the frame is exported as a DMA-BUF
+//! and handed to the compositor. Pixels are never copied or touched by the CPU.
+
+use ffmpeg_sys_next as ff;
+use std::ffi::{CStr, CString};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
+use std::os::unix::ffi::OsStrExt;
+use std::ptr::{null, null_mut};
+use std::time::{Duration, Instant};
+use wayland_client::globals::{registry_queue_init, GlobalListContents};
+use wayland_client::protocol::{wl_buffer, wl_callback, wl_compositor, wl_region, wl_registry, wl_surface};
+use wayland_client::{delegate_noop, Connection, Dispatch, EventQueue, QueueHandle};
+use wayland_protocols::wp::linux_dmabuf::zv1::client::{
+    zwp_linux_buffer_params_v1::{self as params, ZwpLinuxBufferParamsV1},
+    zwp_linux_dmabuf_v1::{self as dmabuf, ZwpLinuxDmabufV1},
+};
+use wayland_protocols::wp::viewporter::client::{wp_viewport::WpViewport, wp_viewporter::WpViewporter};
+use wayland_protocols_wlr::layer_shell::v1::client::{
+    zwlr_layer_shell_v1::{Layer, ZwlrLayerShellV1},
+    zwlr_layer_surface_v1::{self as layer, Anchor, KeyboardInteractivity, ZwlrLayerSurfaceV1},
+};
+
+const MAX_FPS: f64 = 30.0;
+
+type Result<T> = std::result::Result<T, String>;
+
+// ---------------------------------------------------------------- FFmpeg ----
+
+#[link(name = "va")]
+extern "C" {
+    fn vaSyncSurface(display: *mut libc::c_void, surface: u32) -> libc::c_int;
+}
+
+// Mirrors libavutil/hwcontext_drm.h (stable public ABI).
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmObject { fd: libc::c_int, size: usize, modifier: u64 }
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct DrmPlane { object: libc::c_int, offset: isize, pitch: isize }
+#[repr(C)]
+struct DrmLayer { format: u32, nb_planes: libc::c_int, planes: [DrmPlane; 4] }
+#[repr(C)]
+struct DrmDesc { nb_objects: libc::c_int, objects: [DrmObject; 4], nb_layers: libc::c_int, layers: [DrmLayer; 4] }
+
+const fn fourcc(s: &[u8; 4]) -> u32 {
+    u32::from_le_bytes(*s)
+}
+
+/// Owned AVFrame reference. Holding it keeps the decoder from reusing the surface.
+struct Frame(*mut ff::AVFrame);
+
+impl Frame {
+    fn new() -> Self {
+        let f = unsafe { ff::av_frame_alloc() };
+        assert!(!f.is_null(), "out of memory");
+        Frame(f)
+    }
+    fn surface(&self) -> u32 {
+        unsafe { (*self.0).data[3] as usize as u32 }
+    }
+}
+
+impl Drop for Frame {
+    fn drop(&mut self) {
+        unsafe { ff::av_frame_free(&mut self.0) }
+    }
+}
+
+fn check(code: i32, what: &str) -> Result<i32> {
+    if code >= 0 {
+        return Ok(code);
+    }
+    let mut buf = [0 as libc::c_char; 128];
+    unsafe { ff::av_strerror(code, buf.as_mut_ptr(), buf.len()) };
+    let msg = unsafe { CStr::from_ptr(buf.as_ptr()) }.to_string_lossy();
+    Err(format!("{what}: {msg}"))
+}
+
+/// First render node owned by AMD (PCI vendor 0x1002), so a dGPU is never woken.
+fn amd_render_node() -> Result<CString> {
+    for n in 128..192 {
+        let vendor = std::fs::read_to_string(format!("/sys/class/drm/renderD{n}/device/vendor"));
+        if vendor.is_ok_and(|v| v.trim() == "0x1002") {
+            return Ok(CString::new(format!("/dev/dri/renderD{n}")).unwrap());
+        }
+    }
+    Err("no AMD GPU render node found".into())
+}
+
+unsafe extern "C" fn pick_vaapi(
+    _: *mut ff::AVCodecContext,
+    mut list: *const ff::AVPixelFormat,
+) -> ff::AVPixelFormat {
+    while *list != ff::AVPixelFormat::AV_PIX_FMT_NONE {
+        if *list == ff::AVPixelFormat::AV_PIX_FMT_VAAPI {
+            return *list;
+        }
+        list = list.add(1);
+    }
+    // No software fallback: it would blow the CPU budget.
+    ff::AVPixelFormat::AV_PIX_FMT_NONE
+}
+
+// The process only ever exits as a whole, so these live until then.
+struct Decoder {
+    fmt: *mut ff::AVFormatContext,
+    ctx: *mut ff::AVCodecContext,
+    pkt: *mut ff::AVPacket,
+    va_display: *mut libc::c_void,
+    stream: i32,
+    width: i32,
+    height: i32,
+    fps: f64,
+}
+
+impl Decoder {
+    unsafe fn open(path: &std::ffi::OsStr) -> Result<Self> {
+        ff::av_log_set_level(ff::AV_LOG_ERROR);
+
+        // "file:" stops FFmpeg from treating the argument as a URL.
+        let url = CString::new([b"file:", path.as_bytes()].concat()).map_err(|_| "bad path")?;
+        let mp4 = ff::av_find_input_format(c"mp4".as_ptr());
+        let mut fmt = null_mut();
+        check(ff::avformat_open_input(&mut fmt, url.as_ptr(), mp4, null_mut()), "open mp4")?;
+        check(ff::avformat_find_stream_info(fmt, null_mut()), "read mp4")?;
+        let stream = check(
+            ff::av_find_best_stream(fmt, ff::AVMediaType::AVMEDIA_TYPE_VIDEO, -1, -1, null_mut(), 0),
+            "find video stream",
+        )?;
+
+        // Do not even demux audio or other tracks.
+        for i in 0..(*fmt).nb_streams as i32 {
+            if i != stream {
+                (**(*fmt).streams.add(i as usize)).discard = ff::AVDiscard::AVDISCARD_ALL;
+            }
+        }
+
+        let st = *(*fmt).streams.add(stream as usize);
+        let par = (*st).codecpar;
+        if !matches!((*par).codec_id, ff::AVCodecID::AV_CODEC_ID_H264 | ff::AVCodecID::AV_CODEC_ID_HEVC) {
+            return Err("only H.264 or HEVC video in MP4 is supported".into());
+        }
+        let codec = ff::avcodec_find_decoder((*par).codec_id);
+        if codec.is_null() {
+            return Err("FFmpeg has no decoder for this codec".into());
+        }
+        let ctx = ff::avcodec_alloc_context3(codec);
+        if ctx.is_null() {
+            return Err("out of memory".into());
+        }
+        check(ff::avcodec_parameters_to_context(ctx, par), "codec parameters")?;
+
+        let node = amd_render_node()?;
+        let mut device = null_mut();
+        check(
+            ff::av_hwdevice_ctx_create(
+                &mut device,
+                ff::AVHWDeviceType::AV_HWDEVICE_TYPE_VAAPI,
+                node.as_ptr(),
+                null_mut(),
+                0,
+            ),
+            "open VA-API (is mesa-va-drivers installed?)",
+        )?;
+        // AVVAAPIDeviceContext starts with the VADisplay.
+        let hw = (*((*device).data as *mut ff::AVHWDeviceContext)).hwctx;
+        let va_display = *(hw as *const *mut libc::c_void);
+
+        (*ctx).hw_device_ctx = device; // ownership moves to the codec context
+        (*ctx).get_format = Some(pick_vaapi);
+        (*ctx).thread_count = 1; // the GPU decodes; CPU threads only cost RAM
+        (*ctx).extra_hw_frames = 4; // frames the compositor may be holding
+        check(ff::avcodec_open2(ctx, codec, null_mut()), "open decoder")?;
+
+        let rate = (*st).avg_frame_rate;
+        let fps = if rate.num > 0 && rate.den > 0 { rate.num as f64 / rate.den as f64 } else { MAX_FPS };
+        let pkt = ff::av_packet_alloc();
+        if pkt.is_null() {
+            return Err("out of memory".into());
+        }
+        Ok(Decoder { fmt, ctx, pkt, va_display, stream, width: (*par).width, height: (*par).height, fps })
+    }
+
+    /// Next frame in display order, rewinding at end of file.
+    unsafe fn next(&mut self) -> Result<Frame> {
+        let frame = Frame::new();
+        let mut rewinds = 0;
+        loop {
+            let r = ff::avcodec_receive_frame(self.ctx, frame.0);
+            if r >= 0 {
+                if (*frame.0).format != ff::AVPixelFormat::AV_PIX_FMT_VAAPI as i32 {
+                    return Err("GPU cannot decode this video profile".into());
+                }
+                return Ok(frame);
+            }
+            if r == ff::AVERROR_EOF {
+                // Decoder fully drained: loop back to the start.
+                rewinds += 1;
+                if rewinds > 1 {
+                    return Err("video produced no frames".into());
+                }
+                ff::avcodec_flush_buffers(self.ctx);
+                check(ff::av_seek_frame(self.fmt, self.stream, 0, ff::AVSEEK_FLAG_BACKWARD), "rewind")?;
+                continue;
+            }
+            if r != ff::AVERROR(libc::EAGAIN) {
+                check(r, "decode (unsupported profile?)")?;
+            }
+            let r = ff::av_read_frame(self.fmt, self.pkt);
+            if r == ff::AVERROR_EOF {
+                check(ff::avcodec_send_packet(self.ctx, null()), "drain")?;
+                continue;
+            }
+            check(r, "read")?;
+            if (*self.pkt).stream_index == self.stream {
+                let r = ff::avcodec_send_packet(self.ctx, self.pkt);
+                ff::av_packet_unref(self.pkt);
+                check(r, "decode (unsupported profile?)")?;
+            } else {
+                ff::av_packet_unref(self.pkt);
+            }
+        }
+    }
+}
+
+// --------------------------------------------------------------- Wayland ----
+
+struct Cached {
+    surface: u32,
+    id: u64,
+    buffer: wl_buffer::WlBuffer,
+    held: Option<Frame>,
+}
+
+#[derive(Default)]
+struct State {
+    video: (i32, i32),
+    viewport: Option<WpViewport>,
+    compositor: Option<wl_compositor::WlCompositor>,
+    formats: Vec<(u32, u64)>,
+    cache: Vec<Cached>,
+    configured: bool,
+    waiting_frame: bool,
+    closed: bool,
+}
+
+impl Dispatch<wl_registry::WlRegistry, GlobalListContents> for State {
+    fn event(_: &mut Self, _: &wl_registry::WlRegistry, _: wl_registry::Event, _: &GlobalListContents, _: &Connection, _: &QueueHandle<Self>) {}
+}
+
+delegate_noop!(State: wl_compositor::WlCompositor);
+delegate_noop!(State: wl_region::WlRegion);
+delegate_noop!(State: ignore wl_surface::WlSurface);
+delegate_noop!(State: WpViewporter);
+delegate_noop!(State: WpViewport);
+delegate_noop!(State: ZwlrLayerShellV1);
+delegate_noop!(State: ignore ZwpLinuxBufferParamsV1);
+
+impl Dispatch<ZwpLinuxDmabufV1, ()> for State {
+    fn event(s: &mut Self, _: &ZwpLinuxDmabufV1, e: dmabuf::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let dmabuf::Event::Modifier { format, modifier_hi, modifier_lo } = e {
+            s.formats.push((format, (modifier_hi as u64) << 32 | modifier_lo as u64));
+        }
+    }
+}
+
+impl Dispatch<wl_buffer::WlBuffer, u64> for State {
+    fn event(s: &mut Self, _: &wl_buffer::WlBuffer, e: wl_buffer::Event, id: &u64, _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_buffer::Event::Release = e {
+            if let Some(c) = s.cache.iter_mut().find(|c| c.id == *id) {
+                c.held = None; // surface goes back to the decoder pool
+            }
+        }
+    }
+}
+
+impl Dispatch<wl_callback::WlCallback, ()> for State {
+    fn event(s: &mut Self, _: &wl_callback::WlCallback, e: wl_callback::Event, _: &(), _: &Connection, _: &QueueHandle<Self>) {
+        if let wl_callback::Event::Done { .. } = e {
+            s.waiting_frame = false;
+        }
+    }
+}
+
+impl Dispatch<ZwlrLayerSurfaceV1, wl_surface::WlSurface> for State {
+    fn event(s: &mut Self, ls: &ZwlrLayerSurfaceV1, e: layer::Event, surface: &wl_surface::WlSurface, _: &Connection, qh: &QueueHandle<Self>) {
+        match e {
+            layer::Event::Configure { serial, width, height } => {
+                ls.ack_configure(serial);
+                if width == 0 || height == 0 {
+                    return;
+                }
+                let (w, h) = (width as i32, height as i32);
+                let (vw, vh) = (s.video.0 as f64, s.video.1 as f64);
+                // Fill the screen, cropping the overflow (like CSS "cover").
+                let aspect = w as f64 / h as f64;
+                let (cw, ch) = if vw / vh > aspect { (vh * aspect, vh) } else { (vw, vw / aspect) };
+                let vp = s.viewport.as_ref().unwrap();
+                vp.set_source((vw - cw) / 2.0, (vh - ch) / 2.0, cw, ch);
+                vp.set_destination(w, h);
+                // Opaque: the compositor can skip everything underneath.
+                let region = s.compositor.as_ref().unwrap().create_region(qh, ());
+                region.add(0, 0, w, h);
+                surface.set_opaque_region(Some(&region));
+                region.destroy();
+                surface.commit();
+                s.configured = true;
+            }
+            layer::Event::Closed => s.closed = true,
+            _ => {}
+        }
+    }
+}
+
+/// Import a decoded surface as a wl_buffer. Happens once per surface in the pool.
+unsafe fn import(
+    frame: &Frame,
+    linux_dmabuf: &ZwpLinuxDmabufV1,
+    formats: &[(u32, u64)],
+    qh: &QueueHandle<State>,
+    id: u64,
+) -> Result<wl_buffer::WlBuffer> {
+    let drm = Frame::new();
+    (*drm.0).format = ff::AVPixelFormat::AV_PIX_FMT_DRM_PRIME as i32;
+    check(ff::av_hwframe_map(drm.0, frame.0, 1 /* AV_HWFRAME_MAP_READ */), "export DMA-BUF")?;
+    let d = &*((*drm.0).data[0] as *const DrmDesc);
+
+    let format = match d.layers[0].format {
+        f if f == fourcc(b"R8  ") || f == fourcc(b"NV12") => fourcc(b"NV12"),
+        f if f == fourcc(b"R16 ") || f == fourcc(b"P010") => fourcc(b"P010"),
+        f => return Err(format!("unexpected surface format {f:#x}")),
+    };
+
+    let p = linux_dmabuf.create_params(qh, ());
+    let mut index = 0;
+    for l in &d.layers[..d.nb_layers as usize] {
+        for plane in &l.planes[..l.nb_planes as usize] {
+            let obj = d.objects[plane.object as usize];
+            if !formats.contains(&(format, obj.modifier)) {
+                return Err(format!(
+                    "compositor does not accept {} with modifier {:#x}",
+                    String::from_utf8_lossy(&format.to_le_bytes()),
+                    obj.modifier
+                ));
+            }
+            p.add(
+                BorrowedFd::borrow_raw(obj.fd), // duplicated by wayland-client on send
+                index,
+                plane.offset as u32,
+                plane.pitch as u32,
+                (obj.modifier >> 32) as u32,
+                obj.modifier as u32,
+            );
+            index += 1;
+        }
+    }
+    let buffer = p.create_immed((*frame.0).width, (*frame.0).height, format, params::Flags::empty(), qh, id);
+    p.destroy();
+    Ok(buffer) // dropping `drm` closes our copies of the fds
+}
+
+/// Sleep until there is something to do. No busy loop; zero wakeups while hidden.
+fn wait(queue: &mut EventQueue<State>, state: &mut State, due: Instant) -> Result<()> {
+    let err = |e: &dyn std::fmt::Display| format!("wayland: {e}");
+    loop {
+        queue.dispatch_pending(state).map_err(|e| err(&e))?;
+        if state.closed {
+            return Ok(());
+        }
+        let ready = state.configured && !state.waiting_frame;
+        let now = Instant::now();
+        if ready && now >= due {
+            return Ok(());
+        }
+        queue.flush().map_err(|e| err(&e))?;
+        let Some(guard) = queue.prepare_read() else { continue };
+        let timeout = if ready { (due - now).as_micros().div_ceil(1000) as i32 } else { -1 };
+        let mut fd = libc::pollfd {
+            fd: guard.connection_fd().as_fd().as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        if unsafe { libc::poll(&mut fd, 1, timeout) } > 0 {
+            guard.read().map_err(|e| err(&e))?;
+        }
+    }
+}
+
+fn run() -> Result<()> {
+    let mut args = std::env::args_os().skip(1);
+    let (Some(path), None) = (args.next(), args.next()) else {
+        return Err("usage: vwall <video.mp4>".into());
+    };
+    let mut dec = unsafe { Decoder::open(&path)? };
+
+    let conn = Connection::connect_to_env().map_err(|e| format!("no Wayland session: {e}"))?;
+    let (globals, mut queue) = registry_queue_init::<State>(&conn).map_err(|e| e.to_string())?;
+    let qh = queue.handle();
+    let missing = |n: &str| format!("compositor lacks {n}");
+
+    let compositor: wl_compositor::WlCompositor =
+        globals.bind(&qh, 4..=4, ()).map_err(|_| missing("wl_compositor v4"))?;
+    let shell: ZwlrLayerShellV1 = globals
+        .bind(&qh, 1..=4, ())
+        .map_err(|_| missing("wlr-layer-shell (GNOME is not supported)"))?;
+    let linux_dmabuf: ZwpLinuxDmabufV1 =
+        globals.bind(&qh, 3..=3, ()).map_err(|_| missing("linux-dmabuf v3"))?;
+    let viewporter: WpViewporter = globals.bind(&qh, 1..=1, ()).map_err(|_| missing("viewporter"))?;
+
+    let surface = compositor.create_surface(&qh, ());
+    let ls = shell.get_layer_surface(&surface, None, Layer::Background, "vwall".into(), &qh, surface.clone());
+    ls.set_anchor(Anchor::Top | Anchor::Bottom | Anchor::Left | Anchor::Right);
+    ls.set_exclusive_zone(-1);
+    ls.set_keyboard_interactivity(KeyboardInteractivity::None);
+    let input = compositor.create_region(&qh, ()); // empty: clicks pass through
+    surface.set_input_region(Some(&input));
+    input.destroy();
+
+    let mut state = State {
+        video: (dec.width, dec.height),
+        viewport: Some(viewporter.get_viewport(&surface, &qh, ())),
+        compositor: Some(compositor),
+        ..State::default()
+    };
+    surface.commit();
+    queue.roundtrip(&mut state).map_err(|e| e.to_string())?;
+
+    // Show at most MAX_FPS; faster sources drop frames evenly.
+    let out_fps = dec.fps.min(MAX_FPS);
+    let interval = Duration::from_secs_f64(1.0 / out_fps);
+    let keep = out_fps / dec.fps;
+    let mut credit = 1.0 - keep;
+    let mut due = Instant::now();
+    let mut pool: *mut u8 = null_mut();
+    let mut pool_ref: *mut ff::AVBufferRef = null_mut();
+    let mut next_id = 0u64;
+
+    loop {
+        wait(&mut queue, &mut state, due)?;
+        if state.closed {
+            return Ok(());
+        }
+
+        let frame = loop {
+            let f = unsafe { dec.next()? };
+            credit += keep;
+            if credit >= 1.0 - 1e-6 {
+                credit -= 1.0;
+                break f;
+            }
+        };
+
+        // A new surface pool (rare: stream parameters changed) invalidates the cache.
+        unsafe {
+            let hw = (*frame.0).hw_frames_ctx;
+            if (*hw).data != pool {
+                for c in state.cache.drain(..) {
+                    c.buffer.destroy();
+                }
+                ff::av_buffer_unref(&mut pool_ref);
+                pool_ref = ff::av_buffer_ref(hw); // pins the address we compare
+                pool = (*hw).data;
+            }
+        }
+
+        let sid = frame.surface();
+        let i = match state.cache.iter().position(|c| c.surface == sid) {
+            Some(i) => i,
+            None => {
+                next_id += 1;
+                let buffer = unsafe { import(&frame, &linux_dmabuf, &state.formats, &qh, next_id)? };
+                state.cache.push(Cached { surface: sid, id: next_id, buffer, held: None });
+                state.cache.len() - 1
+            }
+        };
+
+        // Make sure the video engine has finished writing before display.
+        if unsafe { vaSyncSurface(dec.va_display, sid) } != 0 {
+            return Err("vaSyncSurface failed".into());
+        }
+        surface.attach(Some(&state.cache[i].buffer), 0, 0);
+        surface.damage_buffer(0, 0, i32::MAX, i32::MAX);
+        surface.frame(&qh, ());
+        state.waiting_frame = true;
+        surface.commit();
+        state.cache[i].held = Some(frame);
+
+        // Absolute schedule without drift; after a pause, do not try to catch up.
+        due += interval;
+        let now = Instant::now();
+        if due + interval < now {
+            due = now;
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("vwall: {e}");
+        std::process::exit(1);
+    }
+}

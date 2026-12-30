@@ -1,8 +1,0 @@
-cmake_minimum_required(VERSION 3.22)
-project(pdf C)
-set(M ${CMAKE_SOURCE_DIR}/../../../../mupdf)
-add_library(pdf SHARED pdf.c core.c)
-target_compile_options(pdf PRIVATE -Wall -Wextra -Wno-unused-parameter)
-target_include_directories(pdf PRIVATE ${M}/include)
-target_link_libraries(pdf ${M}/build/android/libmupdf.a ${M}/build/android/libmupdf-third.a jnigraphics m log)
-target_link_options(pdf PRIVATE -Wl,-z,max-page-size=16384)
