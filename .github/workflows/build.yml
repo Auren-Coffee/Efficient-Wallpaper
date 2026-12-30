@@ -31,6 +31,7 @@ jobs:
             --disable-everything --disable-autodetect \
             --disable-programs --disable-doc --disable-network \
             --disable-avdevice --disable-avfilter --disable-swscale --disable-swresample \
+            --disable-error-resilience \
             --enable-static --disable-shared --enable-pic --enable-small --enable-pthreads \
             --enable-vaapi --enable-libdrm \
             --enable-protocol=file \
