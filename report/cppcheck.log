@@ -1,0 +1,12 @@
+Checking app/src/main/cpp/core.c ...
+app/src/main/cpp/core.c:34:7: error: There is an unknown macro here somewhere. Configuration is required. If fz_catch is a macro then please configure it. [unknownMacro]
+    } fz_catch(ctx) d->pages = 0;
+      ^
+1/3 files checked 5% done
+Checking app/src/main/cpp/pdf.c ...
+2/3 files checked 7% done
+Checking app/src/main/cpp/reflow.c ...
+app/src/main/cpp/reflow.c:1170:7: error: There is an unknown macro here somewhere. Configuration is required. If fz_always is a macro then please configure it. [unknownMacro]
+    } fz_always(ctx) fz_drop_device(ctx, &d->super);
+      ^
+3/3 files checked 100% done

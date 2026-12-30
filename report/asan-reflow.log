@@ -1,0 +1,24 @@
+== /tmp/pp-build/corpus/code.pdf 
+== /tmp/pp-build/corpus/code.pdf --scan
+== /tmp/pp-build/corpus/code.pdf --hide-figures
+== /tmp/pp-build/corpus/columns.pdf 
+== /tmp/pp-build/corpus/columns.pdf --scan
+== /tmp/pp-build/corpus/columns.pdf --hide-figures
+== /tmp/pp-build/corpus/huge.pdf 
+== /tmp/pp-build/corpus/huge.pdf --scan
+== /tmp/pp-build/corpus/huge.pdf --hide-figures
+== /tmp/pp-build/corpus/inject.pdf 
+== /tmp/pp-build/corpus/inject.pdf --scan
+== /tmp/pp-build/corpus/inject.pdf --hide-figures
+== /tmp/pp-build/corpus/plain.pdf 
+== /tmp/pp-build/corpus/plain.pdf --scan
+== /tmp/pp-build/corpus/plain.pdf --hide-figures
+== /tmp/pp-build/corpus/short.pdf 
+== /tmp/pp-build/corpus/short.pdf --scan
+== /tmp/pp-build/corpus/short.pdf --hide-figures
+== /tmp/pp-build/corpus/table.pdf 
+== /tmp/pp-build/corpus/table.pdf --scan
+== /tmp/pp-build/corpus/table.pdf --hide-figures
+== /tmp/pp-build/corpus/tiny.pdf 
+== /tmp/pp-build/corpus/tiny.pdf --scan
+== /tmp/pp-build/corpus/tiny.pdf --hide-figures
