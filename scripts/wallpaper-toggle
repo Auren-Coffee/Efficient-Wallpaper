@@ -1,0 +1,21 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+BINARY="$HOME/.local/bin/wallpaper"
+VIDEO="$HOME/.local/share/wallpaper/wallpaper.mp4"
+
+if pgrep -x wallpaper >/dev/null 2>&1; then
+    pkill -INT -x wallpaper
+else
+    if [[ ! -x "$BINARY" ]]; then
+        echo "Wallpaper binary not found: $BINARY"
+        exit 1
+    fi
+
+    if [[ ! -f "$VIDEO" ]]; then
+        echo "Wallpaper video not found: $VIDEO"
+        exit 1
+    fi
+
+    nohup "$BINARY" "$VIDEO" >/dev/null 2>&1 &
+fi

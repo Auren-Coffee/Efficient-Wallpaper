@@ -31,6 +31,25 @@ const DRM_FORMAT_MOD_INVALID: u64 = 0x00ff_ffff_ffff_ffff;
 
 type Result<T> = std::result::Result<T, String>;
 
+fn has_mp4_extension(path: &std::ffi::OsStr) -> bool {
+    std::path::Path::new(path)
+        .extension()
+        .is_some_and(|ext| ext.as_bytes().eq_ignore_ascii_case(b"mp4"))
+}
+
+fn validate_duration_us(duration_us: i64) -> Result<()> {
+    if duration_us <= 0 {
+        return Err("video duration is missing; a bounded MP4 duration is required".into());
+    }
+    if duration_us > MAX_DURATION_US {
+        return Err(format!(
+            "video is {:.1}s long (maximum supported is 10s)",
+            duration_us as f64 / 1_000_000.0
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------- FFmpeg ----
 
 #[link(name = "va")]
@@ -179,15 +198,7 @@ impl Decoder {
         } else {
             0
         };
-        if dur_us <= 0 {
-            return Err("video duration is missing; a bounded MP4 duration is required".into());
-        }
-        if dur_us > MAX_DURATION_US {
-            return Err(format!(
-                "video is {:.1}s long (maximum supported is 10s)",
-                dur_us as f64 / 1_000_000.0
-            ));
-        }
+        validate_duration_us(dur_us)?;
 
         if (*par).codec_id != ff::AVCodecID::AV_CODEC_ID_H264 {
             return Err("only 8-bit H.264 video in MP4 is supported".into());
@@ -583,10 +594,7 @@ fn run() -> Result<()> {
     let (Some(path), None) = (args.next(), args.next()) else {
         return Err("usage: vwall <video.mp4>".into());
     };
-    if !std::path::Path::new(&path)
-        .extension()
-        .is_some_and(|ext| ext.as_bytes().eq_ignore_ascii_case(b"mp4"))
-    {
+    if !has_mp4_extension(&path) {
         return Err("only .mp4 video files are supported".into());
     }
     // One malloc arena, and return large freed blocks to the kernel.
@@ -743,5 +751,35 @@ fn main() {
     if let Err(e) = run() {
         eprintln!("vwall: {e}");
         std::process::exit(1);
+    }
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mp4_extension_is_case_insensitive() {
+        assert!(has_mp4_extension(std::ffi::OsStr::new("clip.mp4")));
+        assert!(has_mp4_extension(std::ffi::OsStr::new("clip.MP4")));
+        assert!(has_mp4_extension(std::ffi::OsStr::new("clip.Mp4")));
+    }
+
+    #[test]
+    fn non_mp4_paths_are_rejected() {
+        assert!(!has_mp4_extension(std::ffi::OsStr::new("clip.mkv")));
+        assert!(!has_mp4_extension(std::ffi::OsStr::new("clip")));
+        assert!(!has_mp4_extension(std::ffi::OsStr::new(".mp4")));
+    }
+
+    #[test]
+    fn duration_limits_are_enforced() {
+        assert!(validate_duration_us(1).is_ok());
+        assert!(validate_duration_us(10_000_000).is_ok());
+        assert!(validate_duration_us(MAX_DURATION_US).is_ok());
+        assert!(validate_duration_us(0).is_err());
+        assert!(validate_duration_us(-1).is_err());
+        assert!(validate_duration_us(MAX_DURATION_US + 1).is_err());
     }
 }
