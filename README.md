@@ -24,18 +24,14 @@
 ## Demo
 
 <p align="center">
-  <video src="https://raw.githubusercontent.com/Auren-Coffee/Efficient-Wallpaper/main/assets/recording.mp4" controls muted playsinline width="90%">
-    Your browser does not support embedded video.
-  </video>
+  <img
+    src="assets/demo.gif"
+    alt="Efficient Wallpaper demonstration"
+    width="1280"
+  >
 </p>
 
-<p align="center">
-  <a href="https://raw.githubusercontent.com/Auren-Coffee/Efficient-Wallpaper/main/assets/recording.mp4" target="_blank">Open or download the demo recording</a>
-</p>
-
-> Add your demonstration video to the repository at `assets/recording.mp4`.
-> GitHub's README renderer may not play repository-hosted video inline in every
-> client. The link above remains available as a fallback.
+> The GIF is demonstration footage only. It is not installed as the default wallpaper.
 
 ## Features
 
@@ -75,9 +71,8 @@ bash install.sh
 The installer downloads:
 
 - `vwall-linux-x86_64.tar.gz` from the `v1.0.0` GitHub Release.
-- The repository archive, to install `scripts/wallpaper-toggle` and the
-  committed `assets/recording.mp4` demo (installed as the default
-  `wallpaper.mp4`).
+- The repository archive, to install `scripts/wallpaper-toggle` and
+  `assets/wallpaper.mp4` as the default wallpaper.
 
 It installs:
 
@@ -85,7 +80,7 @@ It installs:
 |---|---|
 | Player executable | `~/.local/bin/wallpaper` |
 | Toggle script | `~/.local/bin/wallpaper-toggle` |
-| Default wallpaper asset | `~/.local/share/efficient-wallpaper/assets/wallpaper.mp4` |
+| Default wallpaper asset | `~/.local/share/wallpaper/wallpaper.mp4` |
 
 The installer adds `~/.local/bin` to common shell startup files when needed.
 Open a new terminal if the command is not immediately available.
@@ -94,33 +89,24 @@ Open a new terminal if the command is not immediately available.
 
 Run the player directly:
 
-```bash
-~/.local/bin/wallpaper \
-  "$HOME/.local/share/efficient-wallpaper/assets/wallpaper.mp4"
-```
+    ~/.local/bin/wallpaper \
+      "$HOME/.local/share/wallpaper/wallpaper.mp4"
 
 Or use the toggle script:
 
-```bash
-~/.local/bin/wallpaper-toggle
-```
+    ~/.local/bin/wallpaper-toggle
 
-The toggle script checks for the exact process name `wallpaper`. If it is
-already running, it sends `SIGINT` so the player can exit cleanly. Otherwise,
-it launches the player with the default video. No PID file is used.
+The toggle script checks for the exact process name `wallpaper`.
+If it is already running, it sends `SIGINT` so the player can exit
+cleanly. Otherwise, it launches the player with the default wallpaper.
+No PID file is used.
 
-To use a different video:
+If no default wallpaper was installed, place a compatible video at:
 
-```bash
-~/.local/bin/wallpaper-toggle "/absolute/path/to/video.mp4"
-```
+    ~/.local/share/wallpaper/wallpaper.mp4
 
-If no default video was installed, place a compatible file at:
-
-```text
-~/.local/share/efficient-wallpaper/assets/wallpaper.mp4
-```
-
+The default wallpaper is `assets/wallpaper.mp4` from the repository.
+The `assets/demo.gif` file is only the README demonstration and is not installed.
 ## Hyprland keybind
 
 The installer prints the keybind line at the end. Add it to
@@ -328,7 +314,7 @@ Then remove the installed player, toggle script and data directory:
 ```bash
 rm -f "$HOME/.local/bin/wallpaper" \
       "$HOME/.local/bin/wallpaper-toggle"
-rm -rf "$HOME/.local/share/efficient-wallpaper"
+rm -rf "$HOME/.local/share/wallpaper"
 ```
 
 This removes only the files installed by this project. It does not remove
