@@ -20,16 +20,17 @@
 
 ---
 
+
 ## Demo
 
 <p align="center">
-  <video src="assets/recording.mp4" controls muted playsinline width="90%">
+  <video src="https://raw.githubusercontent.com/Auren-Coffee/Efficient-Wallpaper/main/assets/recording.mp4" controls muted playsinline width="90%">
     Your browser does not support embedded video.
   </video>
 </p>
 
 <p align="center">
-  <a href="assets/recording.mp4">Open or download the demo recording</a>
+  <a href="https://raw.githubusercontent.com/Auren-Coffee/Efficient-Wallpaper/main/assets/recording.mp4" target="_blank">Open or download the demo recording</a>
 </p>
 
 > Add your demonstration video to the repository at `assets/recording.mp4`.
